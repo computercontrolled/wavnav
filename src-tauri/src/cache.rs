@@ -16,7 +16,7 @@ impl MetadataCache {
         let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
         let dir = base.join("wavnav");
         let _ = fs::create_dir_all(&dir);
-        let cache_path = dir.join("metadata_cache_v1.json");
+        let cache_path = dir.join("metadata_cache_v2.json");
         Self::load_from(cache_path)
     }
 
@@ -53,6 +53,28 @@ impl MetadataCache {
             }
             if let Ok(mut dirty) = self.dirty.lock() {
                 *dirty = true;
+            }
+        }
+    }
+
+    pub fn update_bpm_batch(&self, updates: &[(String, Option<f32>, Option<String>)]) {
+        if updates.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.entries.lock() {
+            let mut changed = false;
+            for (path, bpm, bpm_source) in updates {
+                if let Some(entry) = guard.get_mut(path) {
+                    entry.bpm = *bpm;
+                    entry.bpm_source = bpm_source.clone();
+                    entry.bpm_analyzed = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(mut dirty) = self.dirty.lock() {
+                    *dirty = true;
+                }
             }
         }
     }

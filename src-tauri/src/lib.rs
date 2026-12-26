@@ -1,5 +1,6 @@
 mod audio_player;
 mod cache;
+mod dsp;
 mod exporter;
 mod models;
 mod scanner;
@@ -9,13 +10,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::audio_player::AudioPlayer;
 use crate::cache::MetadataCache;
 use crate::models::{
-    AudioFileInfo, DirectoryEntry, ExportKitRequest, ExportKitResult, PlaybackStatus,
-    ScanBatchEvent, WaveformData,
+    AudioFileInfo, BpmEntry, BpmUpdateEvent, DirectoryEntry, ExportKitRequest, ExportKitResult,
+    PlaybackStatus, ScanBatchEvent, WaveformData,
 };
 use crate::waveform::WaveformCache;
 
@@ -194,6 +196,8 @@ fn start_scan(
     let root_buf = root.to_path_buf();
 
     std::thread::spawn(move || {
+        let mut bpm_candidates: Vec<(String, f64)> = Vec::new();
+
         let (total, cancelled) = scanner::scan_directory_batched(
             &root_buf,
             flatten,
@@ -201,6 +205,15 @@ fn start_scan(
             &cache,
             &cancel,
             |batch, scanned_count| {
+                for f in &batch {
+                    if f.error.is_none()
+                        && f.bpm.is_none()
+                        && !f.bpm_analyzed
+                        && f.duration_secs >= 1.4
+                    {
+                        bpm_candidates.push((f.path.clone(), f.duration_secs));
+                    }
+                }
                 let _ = app.emit(
                     "scan-batch",
                     ScanBatchEvent {
@@ -224,6 +237,47 @@ fn start_scan(
                 cancelled,
             },
         );
+
+        // Phase 2: Background parallel audio BPM detection for unanalyzed loops (>= 1.4s)
+        if !cancelled && !bpm_candidates.is_empty() {
+            for chunk in bpm_candidates.chunks(24) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let results: Vec<(String, Option<f32>, Option<String>)> = chunk
+                    .par_iter()
+                    .map(|(path, dur)| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return (path.clone(), None, None);
+                        }
+                        let est = dsp::estimate_bpm_from_audio(Path::new(path), *dur);
+                        let src = est.map(|_| "estimated".to_string());
+                        (path.clone(), est, src)
+                    })
+                    .collect();
+
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                cache.update_bpm_batch(&results);
+
+                let updates: Vec<BpmEntry> = results
+                    .into_iter()
+                    .filter(|(_, bpm, _)| bpm.is_some())
+                    .map(|(path, bpm, bpm_source)| BpmEntry {
+                        path,
+                        bpm,
+                        bpm_source,
+                    })
+                    .collect();
+
+                if !updates.is_empty() {
+                    let _ = app.emit("bpm-update", BpmUpdateEvent { scan_id, updates });
+                }
+            }
+            cache.flush();
+        }
     });
 
     Ok(scan_id)
@@ -269,8 +323,35 @@ async fn get_waveform(
 }
 
 #[tauri::command]
+async fn detect_transients(
+    path: String,
+    max_slices: usize,
+    sensitivity: f32,
+) -> Result<Vec<f64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        dsp::detect_transients(Path::new(&path), max_slices, sensitivity)
+    })
+    .await
+    .map_err(|e| format!("Transient detection failed: {}", e))?
+}
+
+#[tauri::command]
 fn play_audio(state: State<'_, AppState>, path: String, loop_enabled: bool, volume: f32) {
     state.player.play(path, loop_enabled, volume);
+}
+
+#[tauri::command]
+fn play_audio_range(
+    state: State<'_, AppState>,
+    path: String,
+    start_secs: f64,
+    end_secs: f64,
+    loop_enabled: bool,
+    volume: f32,
+) {
+    state
+        .player
+        .play_range(path, start_secs, end_secs, loop_enabled, volume);
 }
 
 #[tauri::command]
@@ -342,7 +423,9 @@ pub fn run() {
             cancel_scan,
             load_existing_kit_folder,
             get_waveform,
+            detect_transients,
             play_audio,
+            play_audio_range,
             toggle_pause_audio,
             stop_audio,
             seek_audio,

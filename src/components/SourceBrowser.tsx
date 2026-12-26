@@ -14,11 +14,13 @@ import {
   AlertTriangle,
   FolderOpen,
   FileAudio,
+  Scissors,
 } from "lucide-react";
 import { AudioFileInfo, FilterState, SortConfig, SortField } from "../types";
 import {
   formatBitDepth,
   formatBitRate,
+  formatBpm,
   formatBytes,
   formatChannels,
   formatDuration,
@@ -55,6 +57,8 @@ interface SourceBrowserProps {
     opts: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }
   ) => void;
   onAddFilesToKit: (files: AudioFileInfo[]) => void;
+  onOpenSlicer: (file: AudioFileInfo) => void;
+  bpmOverrides: Record<string, number>;
   filteredFiles: AudioFileInfo[];
 }
 
@@ -83,6 +87,8 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
   onChangeSort,
   onSelectRow,
   onAddFilesToKit,
+  onOpenSlicer,
+  bpmOverrides,
   filteredFiles,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -105,6 +111,7 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
 
   const hasActiveFilters = Boolean(
     filters.search ||
+      filters.bpmRange !== "all" ||
       filters.sampleRate !== "all" ||
       filters.bitDepth !== "all" ||
       filters.channels !== "all" ||
@@ -208,6 +215,20 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
 
           <select
             className="filter-select"
+            value={filters.bpmRange}
+            onChange={(e) => onChangeFilters({ ...filters, bpmRange: e.target.value })}
+            title="Filter by tempo (BPM)"
+          >
+            <option value="all">Any BPM</option>
+            <option value="has">Has BPM</option>
+            <option value="lt100">&lt; 100 BPM</option>
+            <option value="100-125">100–125 BPM</option>
+            <option value="125-145">125–145 BPM</option>
+            <option value="gt145">145+ BPM</option>
+          </select>
+
+          <select
+            className="filter-select"
             value={filters.sampleRate}
             onChange={(e) => onChangeFilters({ ...filters, sampleRate: e.target.value })}
             title="Filter by sample rate"
@@ -260,6 +281,7 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
               onClick={() =>
                 onChangeFilters({
                   search: "",
+                  bpmRange: "all",
                   sampleRate: "all",
                   bitDepth: "all",
                   channels: "all",
@@ -318,6 +340,10 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
             {renderSortIcon("relativeDir")}
           </button>
         )}
+        <button className="col-bpm sortable" onClick={() => onChangeSort("bpm")}>
+          <span>BPM</span>
+          {renderSortIcon("bpm")}
+        </button>
         <button className="col-rate sortable" onClick={() => onChangeSort("sampleRate")}>
           <span>Rate</span>
           {renderSortIcon("sampleRate")}
@@ -389,6 +415,10 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
               const isSelected = selectedPaths.has(file.path);
               const isFocused = focusedPath === file.path;
               const isRowPlaying = playingPath === file.path && isPlaying;
+              const effectiveBpm = bpmOverrides[file.path] ?? file.bpm;
+              const effectiveSource = bpmOverrides[file.path]
+                ? "manual"
+                : file.bpmSource;
 
               return (
                 <div
@@ -444,6 +474,17 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
                     </div>
                   )}
 
+                  <div
+                    className={`col-bpm mono ${effectiveBpm ? "has-bpm" : ""}`}
+                    title={
+                      effectiveBpm
+                        ? `${formatBpm(effectiveBpm, effectiveSource)} BPM (${effectiveSource || "detected"})`
+                        : "No rhythmic tempo detected"
+                    }
+                  >
+                    {formatBpm(effectiveBpm, effectiveSource)}
+                  </div>
+
                   <div className="col-rate mono">{formatSampleRate(file.sampleRate)}</div>
                   <div className="col-bits mono">
                     {formatBitDepth(file.bitDepth, file.encoding)}
@@ -454,6 +495,19 @@ export const SourceBrowser: React.FC<SourceBrowserProps> = ({
                   <div className="col-size mono">{formatBytes(file.sizeBytes)}</div>
 
                   <div className="col-add">
+                    {!file.error && (
+                      <button
+                        className="row-slice-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSlicer(file);
+                        }}
+                        title="Slice sample into up to 16 regions"
+                        tabIndex={-1}
+                      >
+                        <Scissors size={12} />
+                      </button>
+                    )}
                     <button
                       className="row-add-btn"
                       onClick={(e) => {

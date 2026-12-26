@@ -12,9 +12,29 @@ export interface AudioFileInfo {
   durationSecs: number;
   encoding: string;
   bpm: number | null;
+  bpmSource?: "metadata" | "filename" | "estimated" | null;
+  bpmAnalyzed?: boolean;
   rootNote: number | null;
   hasLoop: boolean;
   error: string | null;
+}
+
+export interface BpmEntry {
+  path: string;
+  bpm: number | null;
+  bpmSource: "metadata" | "filename" | "estimated" | null;
+}
+
+export interface BpmUpdateEvent {
+  scanId: number;
+  updates: BpmEntry[];
+}
+
+export interface SliceSpec {
+  startSecs: number;
+  endSecs: number;
+  zeroCrossing: boolean;
+  declickFadeMs: number;
 }
 
 export interface DirectoryEntry {
@@ -69,6 +89,7 @@ export interface SamplerProfile {
 export interface ExportItemSpec {
   sourcePath: string;
   exportFilename: string;
+  slice?: SliceSpec | null;
 }
 
 export interface ExportKitRequest {
@@ -105,6 +126,7 @@ export interface KitItem {
   uid: string;
   file: AudioFileInfo;
   customFilename?: string;
+  slice?: SliceSpec;
 }
 
 export interface KitDraft {
@@ -132,6 +154,7 @@ export type ThemeMode = "dark" | "light" | "system";
 export type SortField =
   | "filename"
   | "relativeDir"
+  | "bpm"
   | "sampleRate"
   | "bitDepth"
   | "bitRateKbps"
@@ -146,6 +169,7 @@ export interface SortConfig {
 
 export interface FilterState {
   search: string;
+  bpmRange: string;
   sampleRate: string;
   bitDepth: string;
   channels: string;

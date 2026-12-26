@@ -105,6 +105,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         items: summary.resolvedItems.map((r) => ({
           sourcePath: r.item.file.path,
           exportFilename: r.exportFilename,
+          slice: r.item.slice ?? null,
         })),
       });
       setResult(res);
@@ -239,10 +240,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       <span className="export-preview-name mono">{r.exportFilename}</span>
                       <span
                         className={`spec-badge ${
-                          r.willConvert ? "tone-convert" : "tone-copy"
+                          r.item.slice
+                            ? "tone-slice"
+                            : r.willConvert
+                            ? "tone-convert"
+                            : "tone-copy"
                         }`}
                       >
-                        {r.willConvert ? "Convert → WAV" : "Copy as-is"}
+                        {r.item.slice
+                          ? "Slice → WAV"
+                          : r.willConvert
+                          ? "Convert → WAV"
+                          : "Copy as-is"}
                       </span>
                     </div>
                   ))}

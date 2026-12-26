@@ -12,8 +12,9 @@ import {
   Check,
   Volume2,
   Music,
+  Scissors,
 } from "lucide-react";
-import { AudioFileInfo, KitDraft, SamplerProfile } from "../types";
+import { AudioFileInfo, KitDraft, KitItem, SamplerProfile } from "../types";
 import { analyzeKit } from "../utils/profileCheck";
 import { formatBitDepth, formatBytes, formatChannels, formatDuration, formatSampleRate } from "../utils/format";
 
@@ -30,7 +31,8 @@ interface KitBuilderProps {
   onUpdateKit: (id: string, updater: (kit: KitDraft) => KitDraft) => void;
   onDropFilesIntoKit: (files: AudioFileInfo[]) => void;
   onReorderKitItems: (fromIdx: number, toIdx: number) => void;
-  onAuditionKitItem: (file: AudioFileInfo) => void;
+  onAuditionKitItem: (item: KitItem) => void;
+  onEditKitItemSlice: (item: KitItem) => void;
   onOpenProfiles: (profileId?: string) => void;
   onOpenExportModal: () => void;
 }
@@ -49,6 +51,7 @@ export const KitBuilder: React.FC<KitBuilderProps> = ({
   onDropFilesIntoKit,
   onReorderKitItems,
   onAuditionKitItem,
+  onEditKitItemSlice,
   onOpenProfiles,
   onOpenExportModal,
 }) => {
@@ -316,7 +319,7 @@ export const KitBuilder: React.FC<KitBuilderProps> = ({
                   setDraggedItemIdx(null);
                   setDragOverItemIdx(null);
                 }}
-                onClick={() => onAuditionKitItem(item.file)}
+                onClick={() => onAuditionKitItem(item)}
               >
                 <div className="kit-item-grip" title="Drag to reorder">
                   <GripVertical size={13} />
@@ -375,7 +378,11 @@ export const KitBuilder: React.FC<KitBuilderProps> = ({
                       {formatSampleRate(item.file.sampleRate)} ·{" "}
                       {formatBitDepth(item.file.bitDepth, item.file.encoding)} ·{" "}
                       {formatChannels(item.file.channels)} ·{" "}
-                      {formatDuration(item.file.durationSecs)}
+                      {formatDuration(
+                        item.slice
+                          ? item.slice.endSecs - item.slice.startSecs
+                          : item.file.durationSecs
+                      )}
                     </span>
 
                     {badges.length > 0 && (
@@ -391,6 +398,19 @@ export const KitBuilder: React.FC<KitBuilderProps> = ({
                 </div>
 
                 <div className="kit-item-actions" onClick={(e) => e.stopPropagation()}>
+                  {!isEditing && !item.file.error && (
+                    <button
+                      className={`icon-btn-tiny ${item.slice ? "slice-edit-active" : ""}`}
+                      onClick={() => onEditKitItemSlice(item)}
+                      title={
+                        item.slice
+                          ? "Fine-tune slice start/end points"
+                          : "Slice this sample"
+                      }
+                    >
+                      <Scissors size={12} />
+                    </button>
+                  )}
                   {!isEditing && (
                     <button
                       className="icon-btn-tiny"

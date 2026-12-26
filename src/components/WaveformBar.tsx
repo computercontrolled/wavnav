@@ -8,11 +8,13 @@ import {
   VolumeX,
   Zap,
   AudioWaveform,
+  Scissors,
 } from "lucide-react";
-import { AudioFileInfo, AudioPrefs, PlaybackStatus, WaveformData } from "../types";
+import { AudioFileInfo, AudioPrefs, PlaybackStatus, SliceSpec, WaveformData } from "../types";
 import {
   formatBitDepth,
   formatBitRate,
+  formatBpm,
   formatBytes,
   formatChannels,
   formatDuration,
@@ -22,6 +24,9 @@ import {
 
 interface WaveformBarProps {
   activeFile: AudioFileInfo | null;
+  activeSlice?: SliceSpec | null;
+  effectiveBpm: number | null;
+  bpmSource?: "metadata" | "filename" | "estimated" | "manual" | null;
   waveform: WaveformData | null;
   waveformLoading: boolean;
   playback: PlaybackStatus;
@@ -32,10 +37,15 @@ interface WaveformBarProps {
   onToggleLoop: () => void;
   onToggleAutoPlay: () => void;
   onChangeVolume: (vol: number) => void;
+  onOpenSlicer: () => void;
+  onAdjustBpm: (multiplier: 0.5 | 2) => void;
 }
 
 export const WaveformBar: React.FC<WaveformBarProps> = ({
   activeFile,
+  activeSlice,
+  effectiveBpm,
+  bpmSource,
   waveform,
   waveformLoading,
   playback,
@@ -46,6 +56,8 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
   onToggleLoop,
   onToggleAutoPlay,
   onChangeVolume,
+  onOpenSlicer,
+  onAdjustBpm,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -86,6 +98,17 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
 
     const midY = height / 2;
 
+    // Highlight active kit slice window if auditioning a sliced kit item
+    if (activeSlice && duration > 0) {
+      const sx = (activeSlice.startSecs / duration) * width;
+      const ex = (activeSlice.endSecs / duration) * width;
+      ctx.fillStyle = "rgba(52, 211, 153, 0.16)";
+      ctx.fillRect(sx, 0, Math.max(2, ex - sx), height);
+      ctx.fillStyle = "#34d399";
+      ctx.fillRect(sx, 0, 1.5, height);
+      ctx.fillRect(ex - 1.5, 0, 1.5, height);
+    }
+
     // Subtle center axis line
     ctx.strokeStyle = centerLine;
     ctx.lineWidth = 1;
@@ -117,7 +140,16 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
       ctx.fillStyle = playheadColor;
       ctx.fillRect(Math.min(width - 2, playX), 2, 2, height - 4);
     }
-  }, [waveform, progress, isCurrentFileLoaded, playback.isPlaying, playback.isPaused, position]);
+  }, [
+    waveform,
+    progress,
+    isCurrentFileLoaded,
+    playback.isPlaying,
+    playback.isPaused,
+    position,
+    activeSlice,
+    duration,
+  ]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!activeFile || duration <= 0) return;
@@ -168,6 +200,16 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
         >
           <Zap size={13} />
           <span>Auto-Play</span>
+        </button>
+
+        <button
+          className="btn btn-secondary btn-xs"
+          disabled={!activeFile || Boolean(activeFile.error)}
+          onClick={onOpenSlicer}
+          title="Open Sample Slicer (chop into up to 16 kit slices)"
+        >
+          <Scissors size={13} />
+          <span>Slice</span>
         </button>
 
         <div className="volume-control" title={`Volume: ${Math.round(audioPrefs.volume * 100)}%`}>
@@ -237,7 +279,28 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
               <span className="meta-chip">{formatBitRate(activeFile.bitRateKbps)}</span>
               <span className="meta-chip">{formatChannels(activeFile.channels)}</span>
               <span className="meta-chip">{formatBytes(activeFile.sizeBytes)}</span>
-              {activeFile.bpm && <span className="meta-chip accent">{activeFile.bpm} BPM</span>}
+              {effectiveBpm && (
+                <span
+                  className="meta-chip bpm-chip"
+                  title={`Tempo (${bpmSource === "estimated" ? "estimated from audio" : bpmSource || "detected"})`}
+                >
+                  <span>{formatBpm(effectiveBpm, bpmSource)} BPM</span>
+                  <button
+                    className="bpm-adj-btn"
+                    onClick={() => onAdjustBpm(0.5)}
+                    title="Half-time (÷2)"
+                  >
+                    ÷2
+                  </button>
+                  <button
+                    className="bpm-adj-btn"
+                    onClick={() => onAdjustBpm(2)}
+                    title="Double-time (×2)"
+                  >
+                    ×2
+                  </button>
+                </span>
+              )}
               {activeFile.rootNote !== null && (
                 <span className="meta-chip accent">Root {formatMidiNote(activeFile.rootNote)}</span>
               )}

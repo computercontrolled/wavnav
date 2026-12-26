@@ -48,3 +48,12 @@ export function formatMidiNote(note: number | null): string {
   const octave = Math.floor(note / 12) - 1;
   return `${NOTE_NAMES[note % 12]}${octave}`;
 }
+
+export function formatBpm(
+  bpm: number | null | undefined,
+  source?: "metadata" | "filename" | "estimated" | "manual" | null
+): string {
+  if (!bpm || !Number.isFinite(bpm) || bpm <= 0) return "—";
+  const rounded = Number.isInteger(bpm) ? String(bpm) : bpm.toFixed(1).replace(/\.0$/, "");
+  return source === "estimated" ? `~${rounded}` : rounded;
+}

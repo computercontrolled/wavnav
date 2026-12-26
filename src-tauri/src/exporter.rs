@@ -6,8 +6,10 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
+use crate::dsp::snap_frame_to_zero_crossing;
 use crate::models::{
     ExportItemOutcome, ExportKitRequest, ExportKitResult, ExportProgressEvent, SamplerProfile,
+    SliceRange,
 };
 use crate::scanner::inspect_single_file;
 use crate::waveform::decode_audio_interleaved;
@@ -79,7 +81,7 @@ where
         let out_filename = sanitize_export_filename(&item.export_filename);
         let out_path = output_dir.join(&out_filename);
 
-        let needs_conv = item_needs_conversion(src_path, &req.profile);
+        let needs_conv = item.slice.is_some() || item_needs_conversion(src_path, &req.profile);
         on_progress(ExportProgressEvent {
             current: idx + 1,
             total,
@@ -114,7 +116,7 @@ where
             }
         } else {
             let wav_out_path = ensure_wav_extension(&out_path);
-            match convert_and_write_wav(src_path, &wav_out_path, &req.profile) {
+            match convert_and_write_wav(src_path, &wav_out_path, &req.profile, item.slice.as_ref()) {
                 Ok(_) => {
                     converted_count += 1;
                     outcomes.push(ExportItemOutcome {
@@ -231,6 +233,7 @@ fn convert_and_write_wav(
     src_path: &Path,
     out_path: &Path,
     profile: &SamplerProfile,
+    slice: Option<&SliceRange>,
 ) -> Result<(), String> {
     let src_root = src_path.parent().unwrap_or_else(|| Path::new(""));
     let src_meta = inspect_single_file(src_path, src_root);
@@ -249,18 +252,66 @@ fn convert_and_write_wav(
         }
     }
 
+    // 0. Slice extraction (if this kit item is a virtual slice)
+    if let Some(sl) = slice {
+        if total_frames > 0 {
+            let mut start_frame = ((sl.start_secs.max(0.0) * src_rate as f64).round() as usize)
+                .min(total_frames.saturating_sub(1));
+            let mut end_frame = ((sl.end_secs.max(0.0) * src_rate as f64).round() as usize)
+                .clamp(start_frame + 1, total_frames);
+
+            if sl.zero_crossing {
+                if start_frame > 0 {
+                    start_frame = snap_frame_to_zero_crossing(&planar, start_frame, src_rate, 8.0);
+                }
+                if end_frame < total_frames {
+                    end_frame = snap_frame_to_zero_crossing(&planar, end_frame, src_rate, 8.0)
+                        .max(start_frame + 1)
+                        .min(total_frames);
+                }
+            }
+
+            for ch in &mut planar {
+                *ch = ch[start_frame..end_frame].to_vec();
+            }
+
+            if sl.declick_fade_ms > 0.0 {
+                let slice_len = planar[0].len();
+                let fade_frames = (((sl.declick_fade_ms as f64 / 1000.0) * src_rate as f64).round()
+                    as usize)
+                    .min(slice_len / 2);
+                if fade_frames > 1 {
+                    for ch in &mut planar {
+                        for i in 0..fade_frames {
+                            let gain = i as f32 / fade_frames as f32;
+                            ch[i] *= gain;
+                            ch[slice_len - 1 - i] *= gain;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sliced_frames = planar.first().map(|c| c.len()).unwrap_or(0);
+
     // 1. Channel conversion (mono downmix or stereo upmix)
-    let target_ch = profile
-        .target_channels
-        .map(|c| c.clamp(1, 2) as usize)
-        .unwrap_or(src_ch);
+    let apply_profile_conv = profile.convert_enabled;
+    let target_ch = if apply_profile_conv {
+        profile
+            .target_channels
+            .map(|c| c.clamp(1, 2) as usize)
+            .unwrap_or(src_ch)
+    } else {
+        src_ch
+    };
 
     let mut planar = match (src_ch, target_ch) {
         (s, t) if s == t => planar,
         (s, 1) if s > 1 => {
             let inv = 1.0 / (s as f32);
-            let mut mono = Vec::with_capacity(total_frames);
-            for i in 0..total_frames {
+            let mut mono = Vec::with_capacity(sliced_frames);
+            for i in 0..sliced_frames {
                 let mut sum = 0.0f32;
                 for ch in 0..s {
                     sum += planar[ch][i];
@@ -281,38 +332,48 @@ fn convert_and_write_wav(
     };
 
     // 2. Resampling if target sample rate differs
-    let target_rate = profile.target_sample_rate.unwrap_or(src_rate);
+    let target_rate = if apply_profile_conv {
+        profile.target_sample_rate.unwrap_or(src_rate)
+    } else {
+        src_rate
+    };
     if target_rate != src_rate && !planar.is_empty() && !planar[0].is_empty() {
         planar = resample_planar(&planar, src_rate, target_rate)?;
     }
 
     // 3. Peak normalization if configured
-    if let Some(target_db) = profile.normalize_db {
-        let mut peak = 0.0f32;
-        for ch in &planar {
-            for &s in ch {
-                let a = s.abs();
-                if a > peak {
-                    peak = a;
+    if apply_profile_conv {
+        if let Some(target_db) = profile.normalize_db {
+            let mut peak = 0.0f32;
+            for ch in &planar {
+                for &s in ch {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
                 }
             }
-        }
-        if peak > 1e-9 {
-            let target_linear = 10.0f32.powf(target_db / 20.0).min(1.0);
-            let gain = target_linear / peak;
-            for ch in &mut planar {
-                for s in ch.iter_mut() {
-                    *s = (*s * gain).clamp(-1.0, 1.0);
+            if peak > 1e-9 {
+                let target_linear = 10.0f32.powf(target_db / 20.0).min(1.0);
+                let gain = target_linear / peak;
+                for ch in &mut planar {
+                    for s in ch.iter_mut() {
+                        *s = (*s * gain).clamp(-1.0, 1.0);
+                    }
                 }
             }
         }
     }
 
     // 4. Write WAV via hound
-    let target_bits = profile
-        .target_bit_depth
-        .or(src_meta.bit_depth)
-        .unwrap_or(16);
+    let target_bits = if apply_profile_conv {
+        profile
+            .target_bit_depth
+            .or(src_meta.bit_depth)
+            .unwrap_or(16)
+    } else {
+        src_meta.bit_depth.unwrap_or(16)
+    };
 
     let (bits_per_sample, sample_format) = match target_bits {
         24 => (24u16, SampleFormat::Int),
@@ -579,6 +640,7 @@ mod tests {
             items: vec![ExportItemSpec {
                 source_path: src_wav.to_string_lossy().to_string(),
                 export_filename: "01_Kick.wav".to_string(),
+                slice: None,
             }],
         };
 
@@ -655,6 +717,7 @@ mod tests {
             items: vec![ExportItemSpec {
                 source_path: src_wav.to_string_lossy().to_string(),
                 export_filename: "Float32_Loop.wav".to_string(),
+                slice: None,
             }],
         };
 
@@ -672,5 +735,108 @@ mod tests {
         let second = export_kit(&req, |_| {}).unwrap();
         assert_eq!(second.copied_count, 1);
         assert_eq!(second.failed_count, 0);
+    }
+
+    #[test]
+    fn test_bpm_detection_transients_and_slice_export() {
+        use crate::dsp::{detect_transients, estimate_bpm_from_audio, parse_bpm_from_text};
+
+        // 1. Filename BPM parsing
+        assert_eq!(parse_bpm_from_text("Amen_128bpm_Break.wav", ""), Some(128.0));
+        assert_eq!(parse_bpm_from_text("Kick_01.wav", "Loops/124 BPM House"), Some(124.0));
+        assert_eq!(parse_bpm_from_text("bpm_96.5_loop.wav", ""), Some(96.5));
+        assert_eq!(parse_bpm_from_text("808_Kick_01.wav", "Drums/909"), None);
+
+        // 2. Synthesize a 4-second 120 BPM drum pulse (8 hits, 0.5s apart) at 44.1 kHz
+        let dir = tempdir().unwrap();
+        let pulse_wav = dir.path().join("DrumLoop.wav");
+        let sr = 44_100u32;
+        let total_frames = sr as usize * 4;
+        {
+            let spec = WavSpec {
+                channels: 1,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: SampleFormat::Int,
+            };
+            let mut writer = WavWriter::create(&pulse_wav, spec).unwrap();
+            let beat_frames = sr as usize / 2; // 0.5s -> 120 BPM
+            for i in 0..total_frames {
+                let in_beat = i % beat_frames;
+                let t = in_beat as f32 / sr as f32;
+                let env = (-t * 28.0).exp();
+                let tone = (2.0 * std::f32::consts::PI * 95.0 * t).sin();
+                let s = (tone * env * 0.85 * 32767.0) as i16;
+                writer.write_sample(s).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let est = estimate_bpm_from_audio(&pulse_wav, 4.0);
+        assert!(
+            est.map(|b| (b - 120.0).abs() <= 1.5).unwrap_or(false),
+            "Expected ~120 BPM on 4-on-the-floor pulse, got {:?}",
+            est
+        );
+
+        // 3. Steady non-rhythmic sine drone should be rejected by confidence gating
+        let drone_wav = dir.path().join("AmbientPad.wav");
+        write_test_wav(&drone_wav, sr, 1, 16, total_frames);
+        let drone_est = estimate_bpm_from_audio(&drone_wav, 4.0);
+        assert_eq!(drone_est, None, "Expected None for steady non-rhythmic drone");
+
+        // 4. Transient detection should find the 8 drum hits cleanly
+        let transients = detect_transients(&pulse_wav, 8, 0.7).unwrap();
+        assert_eq!(transients.len(), 8, "Expected 8 transients, got {:?}", transients);
+        assert!(transients[0] < 0.05);
+        assert!((transients[1] - 0.5).abs() < 0.05);
+
+        // 5. Export virtual slice [0.50s, 1.00s] with zero-crossing snap + 2ms de-click fade
+        let out_root = dir.path().join("SlicedOut");
+        fs::create_dir_all(&out_root).unwrap();
+        let generic = SamplerProfile {
+            id: "generic".to_string(),
+            name: "Generic".to_string(),
+            description: "Generic".to_string(),
+            builtin: true,
+            convert_enabled: false,
+            target_sample_rate: None,
+            target_bit_depth: None,
+            target_channels: None,
+            normalize_db: None,
+            max_slots: None,
+            max_kit_size_mb: None,
+            ascii_only: false,
+            max_filename_len: None,
+            auto_number_prefix: false,
+        };
+
+        let slice_req = ExportKitRequest {
+            kit_name: "SlicedKit".to_string(),
+            destination_dir: out_root.to_string_lossy().to_string(),
+            conflict_mode: "overwrite".to_string(),
+            profile: generic,
+            items: vec![ExportItemSpec {
+                source_path: pulse_wav.to_string_lossy().to_string(),
+                export_filename: "DrumLoop_02.wav".to_string(),
+                slice: Some(SliceRange {
+                    start_secs: 0.50,
+                    end_secs: 1.00,
+                    zero_crossing: true,
+                    declick_fade_ms: 2.0,
+                }),
+            }],
+        };
+
+        let res = export_kit(&slice_req, |_| {}).unwrap();
+        assert_eq!(res.converted_count, 1);
+        assert_eq!(res.failed_count, 0);
+        let out_file = Path::new(&res.output_dir).join("DrumLoop_02.wav");
+        let meta = inspect_single_file(&out_file, Path::new(&res.output_dir));
+        assert!(
+            (meta.duration_secs - 0.5).abs() < 0.03,
+            "Expected ~0.50s slice duration, got {}",
+            meta.duration_secs
+        );
     }
 }

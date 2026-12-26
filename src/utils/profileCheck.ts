@@ -1,9 +1,9 @@
 import { AudioFileInfo, KitItem, SamplerProfile } from "../types";
-import { formatChannels, formatSampleRate } from "./format";
+import { formatChannels, formatDuration, formatSampleRate } from "./format";
 
 export interface ItemBadge {
   label: string;
-  tone: "convert" | "warn" | "error" | "collision";
+  tone: "convert" | "warn" | "error" | "collision" | "slice";
 }
 
 export interface ResolvedKitItem {
@@ -149,10 +149,14 @@ export function analyzeKit(
   let errorCount = 0;
 
   const resolvedItems: ResolvedKitItem[] = items.map((item, idx) => {
-    totalBytes += item.file.sizeBytes;
+    const sliceRatio =
+      item.slice && item.file.durationSecs > 0
+        ? Math.min(1, Math.max(0.01, (item.slice.endSecs - item.slice.startSecs) / item.file.durationSecs))
+        : 1;
+    totalBytes += Math.round(item.file.sizeBytes * sliceRatio);
     if (item.file.error) errorCount += 1;
 
-    const convert = willFileConvert(item.file, profile);
+    const convert = Boolean(item.slice) || willFileConvert(item.file, profile);
     if (convert) convertCount += 1;
     else copyCount += 1;
 
@@ -217,6 +221,12 @@ export function analyzeKit(
     seenLower.set(candidate.toLowerCase(), 1);
 
     const badges = computeItemBadges(item.file, profile);
+    if (item.slice) {
+      badges.unshift({
+        label: `Slice ${formatDuration(item.slice.startSecs)}–${formatDuration(item.slice.endSecs)}`,
+        tone: "slice",
+      });
+    }
     if (hadCollision) {
       badges.push({ label: "Renamed (collision)", tone: "collision" });
     }

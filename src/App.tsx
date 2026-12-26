@@ -7,6 +7,7 @@ import {
   KitItem,
   PlaybackStatus,
   SamplerProfile,
+  SliceSpec,
   SortConfig,
   SortField,
   WaveformData,
@@ -24,9 +25,11 @@ import {
   getPlaybackStatus,
   getWaveform,
   loadExistingKitFolder,
+  onBpmUpdate,
   onScanBatch,
   pickFolderDialog,
   playAudio,
+  playAudioRange,
   seekAudio,
   setAudioLoop,
   setAudioVolume,
@@ -41,9 +44,12 @@ import { KitBuilder } from "./components/KitBuilder";
 import { WaveformBar } from "./components/WaveformBar";
 import { ProfileModal } from "./components/ProfileModal";
 import { ExportModal } from "./components/ExportModal";
+import { SliceCreationResult, SlicerModal } from "./components/SlicerModal";
+import { buildDemoKitItems, DEMO_FILES, demoPlay, getDevShotMode } from "./utils/devPreview";
 
 const DEFAULT_FILTERS: FilterState = {
   search: "",
+  bpmRange: "all",
   sampleRate: "all",
   bitDepth: "all",
   channels: "all",
@@ -81,6 +87,7 @@ export function App() {
 
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [focusedFile, setFocusedFile] = useState<AudioFileInfo | null>(null);
+  const [activeSlice, setActiveSlice] = useState<SliceSpec | null>(null);
   const [activePane, setActivePane] = useState<"browser" | "kit">("browser");
   const lastClickedIdxRef = useRef<number | null>(null);
 
@@ -91,6 +98,10 @@ export function App() {
   const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
   const [editingProfileId, setEditingProfileId] = useState<string | undefined>(undefined);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
+  const [slicerTarget, setSlicerTarget] = useState<{
+    file: AudioFileInfo;
+    editingItem?: KitItem | null;
+  } | null>(null);
 
   const activeScanIdRef = useRef<number>(0);
   const scanRequestSeqRef = useRef<number>(0);
@@ -153,6 +164,65 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Dev-only browser screenshot state loader (?shot=workspace|slicer|profiles|export)
+  useEffect(() => {
+    const shot = getDevShotMode();
+    if (!shot) return;
+    const demoKit: KitDraft = {
+      id: "demo-kit-1",
+      name: "Techno_808_Kit",
+      profileId: "elektron-48-mono",
+      autoNumberPrefix: true,
+      items: buildDemoKitItems(),
+    };
+    const secondKit: KitDraft = {
+      id: "demo-kit-2",
+      name: "House_Breaks_Bank",
+      profileId: "pads-16-sp404",
+      items: [
+        { uid: "demo-b1", file: DEMO_FILES[0] },
+        { uid: "demo-b2", file: DEMO_FILES[1] },
+        { uid: "demo-b3", file: DEMO_FILES[2] },
+      ],
+    };
+    setPersisted((prev) => ({
+      ...prev,
+      theme: "dark",
+      includeOtherFormats: true,
+      lastDestinationDir: "/Volumes/SP404_SD/Kits",
+      pinnedFolders: [
+        { name: "Drum_Packs", path: "/Users/producer/Music/Drum_Packs" },
+        { name: "Hardware_Exports", path: "/Users/producer/Music/Hardware_Exports" },
+      ],
+      kits: [demoKit, secondKit],
+      activeKitId: demoKit.id,
+    }));
+    setCurrentDir("/Users/producer/Music/Drum_Packs");
+    setFlatten(true);
+    const amen = DEMO_FILES[0];
+    setSelectedPaths(new Set([amen.path]));
+    setFocusedFile(amen);
+    demoPlay(amen.path, 0, true, 0.85);
+    setPlayback({
+      path: amen.path,
+      isPlaying: true,
+      isPaused: false,
+      positionSecs: 1.18,
+      durationSecs: amen.durationSecs,
+      loopEnabled: true,
+      volume: 0.85,
+    });
+    if (shot === "slicer") {
+      setSlicerTarget({ file: amen, editingItem: null });
+    } else if (shot === "profiles") {
+      setEditingProfileId("elektron-48-mono");
+      setShowProfileModal(true);
+    } else if (shot === "export") {
+      setShowExportModal(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Subscribe to streaming scan batches from Rust (StrictMode-safe async cleanup)
   useEffect(() => {
     let disposed = false;
@@ -176,6 +246,34 @@ export function App() {
       } else {
         unlisten = fn;
       }
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Subscribe to background Rust BPM updates (Phase 2 of scan)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    onBpmUpdate((evt) => {
+      if (disposed || evt.scanId !== activeScanIdRef.current || evt.updates.length === 0) return;
+      const map = new Map(evt.updates.map((u) => [u.path, u]));
+      setFiles((prev) =>
+        prev.map((f) => {
+          const hit = map.get(f.path);
+          return hit ? { ...f, bpm: hit.bpm, bpmSource: hit.bpmSource, bpmAnalyzed: true } : f;
+        })
+      );
+      setFocusedFile((prev) => {
+        if (!prev) return prev;
+        const hit = map.get(prev.path);
+        return hit ? { ...prev, bpm: hit.bpm, bpmSource: hit.bpmSource, bpmAnalyzed: true } : prev;
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
       disposed = true;
@@ -237,32 +335,42 @@ export function App() {
     };
   }, [focusedFile]);
 
-  // Poll playback status smoothly while playing or paused
+  // Poll playback status smoothly while playing, paused, or while Slicer is open
   useEffect(() => {
-    if (!playback.isPlaying && !playback.isPaused) return;
+    if (!playback.isPlaying && !playback.isPaused && !slicerTarget) return;
     const interval = window.setInterval(() => {
       getPlaybackStatus()
         .then((status) => setPlayback(status))
         .catch(() => {});
-    }, 50);
+    }, 45);
     return () => window.clearInterval(interval);
-  }, [playback.isPlaying, playback.isPaused]);
+  }, [playback.isPlaying, playback.isPaused, slicerTarget]);
 
   const triggerAudition = useCallback(
-    (file: AudioFileInfo, forcePlay = false) => {
+    (file: AudioFileInfo, forcePlay = false, slice?: SliceSpec | null) => {
       setFocusedFile(file);
+      setActiveSlice(slice ?? null);
       if (file.error) return;
       if (forcePlay || persisted.audioPrefs.autoPlayOnNav) {
-        playAudio(
-          file.path,
-          persisted.audioPrefs.loopEnabled,
-          persisted.audioPrefs.volume
-        ).then(() => {
+        const startPromise = slice
+          ? playAudioRange(
+              file.path,
+              slice.startSecs,
+              slice.endSecs,
+              persisted.audioPrefs.loopEnabled,
+              persisted.audioPrefs.volume
+            )
+          : playAudio(
+              file.path,
+              persisted.audioPrefs.loopEnabled,
+              persisted.audioPrefs.volume
+            );
+        startPromise.then(() => {
           setPlayback({
             path: file.path,
             isPlaying: true,
             isPaused: false,
-            positionSecs: 0,
+            positionSecs: slice ? slice.startSecs : 0,
             durationSecs: file.durationSecs,
             loopEnabled: persisted.audioPrefs.loopEnabled,
             volume: persisted.audioPrefs.volume,
@@ -276,10 +384,19 @@ export function App() {
   // Filtered and sorted files
   const filteredFiles = useMemo(() => {
     const q = filters.search.trim().toLowerCase();
+    const overrides = persisted.bpmOverrides;
     const list = files.filter((f) => {
       if (q) {
         const hay = `${f.filename} ${f.relativeDir}`.toLowerCase();
         if (!hay.includes(q)) return false;
+      }
+      if (filters.bpmRange !== "all") {
+        const bpm = overrides[f.path] ?? f.bpm;
+        if (!bpm) return false;
+        if (filters.bpmRange === "lt100" && bpm >= 100) return false;
+        if (filters.bpmRange === "100-125" && (bpm < 100 || bpm > 125)) return false;
+        if (filters.bpmRange === "125-145" && (bpm < 125 || bpm > 145)) return false;
+        if (filters.bpmRange === "gt145" && bpm <= 145) return false;
       }
       if (filters.sampleRate !== "all") {
         if (filters.sampleRate === "other") {
@@ -309,6 +426,11 @@ export function App() {
           return a.filename.localeCompare(b.filename, undefined, { numeric: true }) * mult;
         case "relativeDir":
           return a.relativeDir.localeCompare(b.relativeDir, undefined, { numeric: true }) * mult;
+        case "bpm": {
+          const ba = overrides[a.path] ?? a.bpm ?? -1;
+          const bb = overrides[b.path] ?? b.bpm ?? -1;
+          return (ba - bb) * mult;
+        }
         case "sampleRate":
           return (a.sampleRate - b.sampleRate) * mult;
         case "bitDepth":
@@ -324,7 +446,7 @@ export function App() {
       }
     });
     return list;
-  }, [files, filters, sort]);
+  }, [files, filters, sort, persisted.bpmOverrides]);
 
   // Add files to active kit
   const handleAddFilesToKit = useCallback(
@@ -340,6 +462,68 @@ export function App() {
           k.id === prev.activeKitId ? { ...k, items: [...k.items, ...newItems] } : k
         ),
       }));
+    },
+    []
+  );
+
+  // Add virtual slices to active kit
+  const handleAddSlicesToKit = useCallback((slicesToAdd: SliceCreationResult[]) => {
+    if (slicesToAdd.length === 0) return;
+    const newItems: KitItem[] = slicesToAdd.map((s) => ({
+      uid: `slice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file: s.file,
+      customFilename: s.customFilename,
+      slice: s.slice,
+    }));
+    setPersisted((prev) => ({
+      ...prev,
+      kits: prev.kits.map((k) =>
+        k.id === prev.activeKitId ? { ...k, items: [...k.items, ...newItems] } : k
+      ),
+    }));
+  }, []);
+
+  // Create a brand new Kit tab populated with slices
+  const handleCreateKitFromSlices = useCallback(
+    (kitName: string, slicesToAdd: SliceCreationResult[]) => {
+      if (slicesToAdd.length === 0) return;
+      const newKit: KitDraft = {
+        id: `kit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: kitName || "Sliced Kit",
+        profileId: activeKit.profileId,
+        items: slicesToAdd.map((s) => ({
+          uid: `slice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file: s.file,
+          customFilename: s.customFilename,
+          slice: s.slice,
+        })),
+      };
+      setPersisted((prev) => ({
+        ...prev,
+        kits: [...prev.kits, newKit],
+        activeKitId: newKit.id,
+      }));
+    },
+    [activeKit.profileId]
+  );
+
+  // Update an existing sliced item inside the active kit
+  const handleUpdateExistingSlice = useCallback(
+    (uid: string, customFilename: string, slice: SliceSpec) => {
+      setPersisted((prev) => ({
+        ...prev,
+        kits: prev.kits.map((k) =>
+          k.id === prev.activeKitId
+            ? {
+                ...k,
+                items: k.items.map((it) =>
+                  it.uid === uid ? { ...it, customFilename, slice } : it
+                ),
+              }
+            : k
+        ),
+      }));
+      setActiveSlice(slice);
     },
     []
   );
@@ -382,7 +566,7 @@ export function App() {
   // Global keyboard shortcuts for rapid auditioning & kit assembly
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (showProfileModal || showExportModal) return;
+      if (showProfileModal || showExportModal || slicerTarget) return;
 
       const target = e.target as HTMLElement | null;
       const isInput =
@@ -414,7 +598,8 @@ export function App() {
             curIdx < 0
               ? 0
               : Math.min(activeKit.items.length - 1, Math.max(0, curIdx + delta));
-          triggerAudition(activeKit.items[nextIdx].file, false);
+          const kitItem = activeKit.items[nextIdx];
+          triggerAudition(kitItem.file, false, kitItem.slice ?? null);
         } else if (filteredFiles.length > 0) {
           const curIdx = filteredFiles.findIndex((f) => f.path === focusedFile?.path);
           const nextIdx =
@@ -435,7 +620,7 @@ export function App() {
         if (playback.path === focusedFile.path && (playback.isPlaying || playback.isPaused)) {
           togglePauseAudio().then(() => getPlaybackStatus().then(setPlayback));
         } else {
-          triggerAudition(focusedFile, true);
+          triggerAudition(focusedFile, true, activeSlice);
         }
         return;
       }
@@ -471,8 +656,10 @@ export function App() {
   }, [
     showProfileModal,
     showExportModal,
+    slicerTarget,
     activePane,
     activeKit.items,
+    activeSlice,
     filteredFiles,
     focusedFile,
     selectedPaths,
@@ -569,8 +756,20 @@ export function App() {
     if (playback.path === focusedFile.path && (playback.isPlaying || playback.isPaused)) {
       togglePauseAudio().then(() => getPlaybackStatus().then(setPlayback));
     } else {
-      triggerAudition(focusedFile, true);
+      triggerAudition(focusedFile, true, activeSlice);
     }
+  };
+
+  const handleAdjustBpm = (multiplier: 0.5 | 2) => {
+    if (!focusedFile) return;
+    const current = persisted.bpmOverrides[focusedFile.path] ?? focusedFile.bpm;
+    if (!current) return;
+    const next = Math.round(current * multiplier * 2) / 2;
+    if (next < 30 || next > 320) return;
+    setPersisted((prev) => ({
+      ...prev,
+      bpmOverrides: { ...prev.bpmOverrides, [focusedFile.path]: next },
+    }));
   };
 
   const handleSeek = (secs: number) => {
@@ -676,6 +875,8 @@ export function App() {
           onChangeSort={handleChangeSort}
           onSelectRow={handleSelectBrowserRow}
           onAddFilesToKit={handleAddFilesToKit}
+          onOpenSlicer={(file) => setSlicerTarget({ file, editingItem: null })}
+          bpmOverrides={persisted.bpmOverrides}
         />
 
         <KitBuilder
@@ -716,10 +917,16 @@ export function App() {
           }
           onDropFilesIntoKit={handleAddFilesToKit}
           onReorderKitItems={handleReorderKitItems}
-          onAuditionKitItem={(file) => {
+          onAuditionKitItem={(item) => {
             setActivePane("kit");
-            triggerAudition(file, false);
+            triggerAudition(item.file, false, item.slice ?? null);
           }}
+          onEditKitItemSlice={(item) =>
+            setSlicerTarget({
+              file: item.file,
+              editingItem: item.slice ? item : null,
+            })
+          }
           onOpenProfiles={(profileId) => {
             setEditingProfileId(profileId);
             setShowProfileModal(true);
@@ -730,6 +937,19 @@ export function App() {
 
       <WaveformBar
         activeFile={focusedFile}
+        activeSlice={activeSlice}
+        effectiveBpm={
+          focusedFile
+            ? persisted.bpmOverrides[focusedFile.path] ?? focusedFile.bpm
+            : null
+        }
+        bpmSource={
+          focusedFile
+            ? persisted.bpmOverrides[focusedFile.path]
+              ? "manual"
+              : focusedFile.bpmSource
+            : null
+        }
         waveform={waveform}
         waveformLoading={waveformLoading}
         playback={playback}
@@ -769,7 +989,27 @@ export function App() {
           }));
           setAudioVolume(vol);
         }}
+        onOpenSlicer={() => {
+          if (focusedFile && !focusedFile.error) {
+            setSlicerTarget({ file: focusedFile, editingItem: null });
+          }
+        }}
+        onAdjustBpm={handleAdjustBpm}
       />
+
+      {slicerTarget && (
+        <SlicerModal
+          file={slicerTarget.file}
+          editingItem={slicerTarget.editingItem}
+          volume={persisted.audioPrefs.volume}
+          loopEnabled={persisted.audioPrefs.loopEnabled}
+          playback={playback}
+          onAddSlicesToKit={handleAddSlicesToKit}
+          onCreateKitFromSlices={handleCreateKitFromSlices}
+          onUpdateExistingSlice={handleUpdateExistingSlice}
+          onClose={() => setSlicerTarget(null)}
+        />
+      )}
 
       {showProfileModal && (
         <ProfileModal

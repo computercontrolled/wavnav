@@ -12,6 +12,8 @@ use crate::waveform::decode_audio_interleaved;
 enum PlayerCommand {
     Play {
         path: String,
+        start_secs: Option<f64>,
+        end_secs: Option<f64>,
         loop_enabled: bool,
         volume: f32,
     },
@@ -28,6 +30,8 @@ struct PlaybackMeta {
     sample_rate: u32,
     channels: u16,
     total_samples: usize,
+    start_sample: usize,
+    end_sample: usize,
     duration_secs: f64,
     volume: f32,
     is_paused: bool,
@@ -38,6 +42,8 @@ struct SharedBufferSource {
     samples: Arc<Vec<f32>>,
     sample_rate: u32,
     channels: u16,
+    start_sample: usize,
+    end_sample: usize,
     pos: Arc<AtomicUsize>,
     loop_enabled: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -48,24 +54,27 @@ impl Iterator for SharedBufferSource {
 
     fn next(&mut self) -> Option<Self::Item> {
         let len = self.samples.len();
-        if len == 0 {
+        let end = self.end_sample.min(len);
+        let start = self.start_sample.min(end);
+        if end <= start {
             self.finished.store(true, Ordering::Relaxed);
             return None;
         }
 
         let current = self.pos.load(Ordering::Relaxed);
-        if current >= len {
+        if current >= end {
             if self.loop_enabled.load(Ordering::Relaxed) {
-                self.pos.store(1, Ordering::Relaxed);
-                return Some(self.samples[0]);
+                self.pos.store(start + 1, Ordering::Relaxed);
+                return Some(self.samples[start]);
             } else {
                 self.finished.store(true, Ordering::Relaxed);
                 return None;
             }
         }
 
-        self.pos.store(current + 1, Ordering::Relaxed);
-        Some(self.samples[current])
+        let idx = current.max(start);
+        self.pos.store(idx + 1, Ordering::Relaxed);
+        Some(self.samples[idx])
     }
 }
 
@@ -119,6 +128,8 @@ impl AudioPlayer {
                 match cmd {
                     PlayerCommand::Play {
                         path,
+                        start_secs,
+                        end_secs,
                         loop_enabled: do_loop,
                         volume,
                     } => {
@@ -128,18 +139,47 @@ impl AudioPlayer {
 
                         loop_bg.store(do_loop, Ordering::Relaxed);
                         finished_bg.store(false, Ordering::Relaxed);
-                        pos_bg.store(0, Ordering::Relaxed);
 
-                        match decode_audio_interleaved(Path::new(&path)) {
-                            Ok(decoded) => {
-                                let arc_samples = Arc::new(decoded.samples);
+                        // Reuse cached decoded buffer if re-playing / firing pads on the same file!
+                        let cached_same = meta_bg.lock().ok().and_then(|m| {
+                            if m.path.as_deref() == Some(path.as_str()) {
+                                m.buffer.clone().map(|b| (b, m.sample_rate, m.channels, m.duration_secs))
+                            } else {
+                                None
+                            }
+                        });
+
+                        let loaded = if let Some((buf, sr, ch, dur)) = cached_same {
+                            Ok((buf, sr, ch, dur))
+                        } else {
+                            decode_audio_interleaved(Path::new(&path))
+                                .map(|d| (Arc::new(d.samples), d.sample_rate, d.channels, d.duration_secs))
+                        };
+
+                        match loaded {
+                            Ok((arc_samples, sr, ch, dur)) => {
+                                let total_samples = arc_samples.len();
+                                let ch_usize = ch.max(1) as usize;
+                                let start_sample = start_secs
+                                    .map(|s| ((s.max(0.0) * sr as f64) as usize) * ch_usize)
+                                    .unwrap_or(0)
+                                    .min(total_samples);
+                                let end_sample = end_secs
+                                    .map(|e| ((e.max(0.0) * sr as f64) as usize) * ch_usize)
+                                    .unwrap_or(total_samples)
+                                    .clamp(start_sample, total_samples);
+
+                                pos_bg.store(start_sample, Ordering::Relaxed);
+
                                 {
                                     if let Ok(mut m) = meta_bg.lock() {
                                         m.path = Some(path.clone());
-                                        m.sample_rate = decoded.sample_rate;
-                                        m.channels = decoded.channels;
-                                        m.total_samples = arc_samples.len();
-                                        m.duration_secs = decoded.duration_secs;
+                                        m.sample_rate = sr;
+                                        m.channels = ch;
+                                        m.total_samples = total_samples;
+                                        m.start_sample = start_sample;
+                                        m.end_sample = end_sample;
+                                        m.duration_secs = dur;
                                         m.volume = volume.clamp(0.0, 1.5);
                                         m.is_paused = false;
                                         m.buffer = Some(Arc::clone(&arc_samples));
@@ -151,8 +191,10 @@ impl AudioPlayer {
                                         sink.set_volume(volume.clamp(0.0, 1.5));
                                         let src = SharedBufferSource {
                                             samples: arc_samples,
-                                            sample_rate: decoded.sample_rate,
-                                            channels: decoded.channels,
+                                            sample_rate: sr,
+                                            channels: ch,
+                                            start_sample,
+                                            end_sample,
                                             pos: Arc::clone(&pos_bg),
                                             loop_enabled: Arc::clone(&loop_bg),
                                             finished: Arc::clone(&finished_bg),
@@ -170,16 +212,27 @@ impl AudioPlayer {
                     PlayerCommand::TogglePause => {
                         if let Some(ref sink) = active_sink {
                             if finished_bg.load(Ordering::Relaxed) {
-                                // Replay from start
-                                pos_bg.store(0, Ordering::Relaxed);
-                                finished_bg.store(false, Ordering::Relaxed);
+                                // Replay from start_sample
                                 let replay = meta_bg.lock().ok().and_then(|mut m| {
                                     m.is_paused = false;
-                                    m.buffer.clone().map(|b| (b, m.sample_rate, m.channels, m.volume))
+                                    m.buffer.clone().map(|b| {
+                                        (
+                                            b,
+                                            m.sample_rate,
+                                            m.channels,
+                                            m.start_sample,
+                                            m.end_sample,
+                                            m.volume,
+                                        )
+                                    })
                                 });
-                                if let (Some((buf, sr, ch, vol)), Some((_, ref handle))) =
-                                    (replay, &stream_bundle)
+                                if let (
+                                    Some((buf, sr, ch, start_s, end_s, vol)),
+                                    Some((_, ref handle)),
+                                ) = (replay, &stream_bundle)
                                 {
+                                    pos_bg.store(start_s, Ordering::Relaxed);
+                                    finished_bg.store(false, Ordering::Relaxed);
                                     sink.stop();
                                     if let Ok(new_sink) = Sink::try_new(handle) {
                                         new_sink.set_volume(vol);
@@ -187,6 +240,8 @@ impl AudioPlayer {
                                             samples: buf,
                                             sample_rate: sr,
                                             channels: ch,
+                                            start_sample: start_s,
+                                            end_sample: end_s,
                                             pos: Arc::clone(&pos_bg),
                                             loop_enabled: Arc::clone(&loop_bg),
                                             finished: Arc::clone(&finished_bg),
@@ -223,10 +278,16 @@ impl AudioPlayer {
                                 return None;
                             }
                             let frame = (secs.max(0.0) * m.sample_rate as f64) as usize;
-                            let sample_idx = (frame * m.channels as usize).min(m.total_samples.saturating_sub(1));
+                            let sample_idx = (frame * m.channels as usize)
+                                .min(m.total_samples.saturating_sub(1));
                             let was_finished = finished_bg.load(Ordering::Relaxed);
                             let was_paused = m.is_paused;
                             m.is_paused = false;
+                            // Seeking outside active range expands playback back to full file
+                            if sample_idx < m.start_sample || sample_idx >= m.end_sample {
+                                m.start_sample = 0;
+                                m.end_sample = m.total_samples;
+                            }
                             Some((
                                 sample_idx,
                                 was_finished,
@@ -234,15 +295,30 @@ impl AudioPlayer {
                                 m.buffer.clone(),
                                 m.sample_rate,
                                 m.channels,
+                                m.start_sample,
+                                m.end_sample,
                                 m.volume,
                             ))
                         });
 
-                        if let Some((sample_idx, was_finished, was_paused, maybe_buf, sr, ch, vol)) = seek_info {
+                        if let Some((
+                            sample_idx,
+                            was_finished,
+                            was_paused,
+                            maybe_buf,
+                            sr,
+                            ch,
+                            start_s,
+                            end_s,
+                            vol,
+                        )) = seek_info
+                        {
                             pos_bg.store(sample_idx, Ordering::Relaxed);
                             if was_finished || active_sink.is_none() {
                                 finished_bg.store(false, Ordering::Relaxed);
-                                if let (Some(buf), Some((_, ref handle))) = (maybe_buf, &stream_bundle) {
+                                if let (Some(buf), Some((_, ref handle))) =
+                                    (maybe_buf, &stream_bundle)
+                                {
                                     if let Some(old) = active_sink.take() {
                                         old.stop();
                                     }
@@ -252,6 +328,8 @@ impl AudioPlayer {
                                             samples: buf,
                                             sample_rate: sr,
                                             channels: ch,
+                                            start_sample: start_s,
+                                            end_sample: end_s,
                                             pos: Arc::clone(&pos_bg),
                                             loop_enabled: Arc::clone(&loop_bg),
                                             finished: Arc::clone(&finished_bg),
@@ -294,6 +372,25 @@ impl AudioPlayer {
     pub fn play(&self, path: String, loop_enabled: bool, volume: f32) {
         let _ = self.tx.send(PlayerCommand::Play {
             path,
+            start_secs: None,
+            end_secs: None,
+            loop_enabled,
+            volume,
+        });
+    }
+
+    pub fn play_range(
+        &self,
+        path: String,
+        start_secs: f64,
+        end_secs: f64,
+        loop_enabled: bool,
+        volume: f32,
+    ) {
+        let _ = self.tx.send(PlayerCommand::Play {
+            path,
+            start_secs: Some(start_secs),
+            end_secs: Some(end_secs),
             loop_enabled,
             volume,
         });

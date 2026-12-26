@@ -14,6 +14,7 @@ use symphonia::core::probe::Hint;
 use walkdir::WalkDir;
 
 use crate::cache::MetadataCache;
+use crate::dsp::parse_bpm_from_text;
 use crate::models::{AudioFileInfo, DirectoryEntry};
 
 const IGNORED_DIRS: &[&str] = &[
@@ -253,6 +254,13 @@ fn inspect_audio_file(
     if extension == "wav" {
         match parse_wav_headers(path, size_bytes) {
             Ok(parsed) => {
+                let (bpm, bpm_source, bpm_analyzed) = if let Some(b) = parsed.bpm {
+                    (Some(b), Some("metadata".to_string()), true)
+                } else if let Some(b) = parse_bpm_from_text(&filename, &relative_dir) {
+                    (Some(b), Some("filename".to_string()), true)
+                } else {
+                    (None, None, false)
+                };
                 return AudioFileInfo {
                     path: path_str,
                     filename,
@@ -266,7 +274,9 @@ fn inspect_audio_file(
                     channels: parsed.channels,
                     duration_secs: parsed.duration_secs,
                     encoding: parsed.encoding,
-                    bpm: parsed.bpm,
+                    bpm,
+                    bpm_source,
+                    bpm_analyzed,
                     root_note: parsed.root_note,
                     has_loop: parsed.has_loop,
                     error: None,
@@ -279,24 +289,34 @@ fn inspect_audio_file(
     }
 
     match probe_with_symphonia(path, &extension, size_bytes) {
-        Ok(parsed) => AudioFileInfo {
-            path: path_str,
-            filename,
-            relative_dir,
-            extension,
-            size_bytes,
-            modified_ms,
-            sample_rate: parsed.sample_rate,
-            bit_depth: parsed.bit_depth,
-            bit_rate_kbps: parsed.bit_rate_kbps,
-            channels: parsed.channels,
-            duration_secs: parsed.duration_secs,
-            encoding: parsed.encoding,
-            bpm: None,
-            root_note: None,
-            has_loop: false,
-            error: None,
-        },
+        Ok(parsed) => {
+            let (bpm, bpm_source, bpm_analyzed) =
+                if let Some(b) = parse_bpm_from_text(&filename, &relative_dir) {
+                    (Some(b), Some("filename".to_string()), true)
+                } else {
+                    (None, None, false)
+                };
+            AudioFileInfo {
+                path: path_str,
+                filename,
+                relative_dir,
+                extension,
+                size_bytes,
+                modified_ms,
+                sample_rate: parsed.sample_rate,
+                bit_depth: parsed.bit_depth,
+                bit_rate_kbps: parsed.bit_rate_kbps,
+                channels: parsed.channels,
+                duration_secs: parsed.duration_secs,
+                encoding: parsed.encoding,
+                bpm,
+                bpm_source,
+                bpm_analyzed,
+                root_note: None,
+                has_loop: false,
+                error: None,
+            }
+        }
         Err(err) => AudioFileInfo {
             path: path_str,
             filename,
@@ -311,6 +331,8 @@ fn inspect_audio_file(
             duration_secs: 0.0,
             encoding: "Unknown".to_string(),
             bpm: None,
+            bpm_source: None,
+            bpm_analyzed: true,
             root_note: None,
             has_loop: false,
             error: Some(err),

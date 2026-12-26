@@ -16,9 +16,28 @@ pub struct AudioFileInfo {
     pub duration_secs: f64,
     pub encoding: String,
     pub bpm: Option<f32>,
+    #[serde(default)]
+    pub bpm_source: Option<String>, // "metadata" | "filename" | "estimated"
+    #[serde(default)]
+    pub bpm_analyzed: bool,
     pub root_note: Option<u8>,
     pub has_loop: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BpmEntry {
+    pub path: String,
+    pub bpm: Option<f32>,
+    pub bpm_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BpmUpdateEvent {
+    pub scan_id: u64,
+    pub updates: Vec<BpmEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,9 +101,26 @@ pub struct SamplerProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SliceRange {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    #[serde(default = "default_true")]
+    pub zero_crossing: bool,
+    #[serde(default)]
+    pub declick_fade_ms: f32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportItemSpec {
     pub source_path: String,
     pub export_filename: String,
+    #[serde(default)]
+    pub slice: Option<SliceRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

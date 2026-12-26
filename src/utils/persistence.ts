@@ -12,6 +12,7 @@ export interface PersistedState {
   audioPrefs: AudioPrefs;
   lastDestinationDir: string;
   includeOtherFormats: boolean;
+  bpmOverrides: Record<string, number>;
 }
 
 export function createInitialKit(index = 1): KitDraft {
@@ -38,6 +39,7 @@ export function getDefaultPersistedState(): PersistedState {
     },
     lastDestinationDir: "",
     includeOtherFormats: false,
+    bpmOverrides: {},
   };
 }
 
@@ -77,6 +79,10 @@ export function loadPersistedState(): PersistedState {
       lastDestinationDir:
         typeof parsed.lastDestinationDir === "string" ? parsed.lastDestinationDir : "",
       includeOtherFormats: Boolean(parsed.includeOtherFormats),
+      bpmOverrides:
+        parsed.bpmOverrides && typeof parsed.bpmOverrides === "object"
+          ? parsed.bpmOverrides
+          : {},
     };
   } catch {
     return fallback;
