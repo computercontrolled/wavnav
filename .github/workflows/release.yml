@@ -1,0 +1,75 @@
+name: Release WavNav (macOS Universal & Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: '--target universal-apple-darwin --bundles dmg'
+            rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+          - platform: windows-latest
+            args: '--bundles nsis'
+            rust_targets: 'x86_64-pc-windows-msvc'
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build and upload release bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'WavNav v__VERSION__'
+          releaseBody: |
+            ## WavNav v__VERSION__
+
+            Cross-platform hardware sampler WAV organizer, folder flattener, BPM detector, and 1–16 pad sample slicer.
+
+            ### Downloads
+            - **macOS (Universal — Apple Silicon & Intel):** Download the `.dmg`, open it, and drag **WavNav** into Applications.
+            - **Windows (64-bit):** Download and run the `-setup.exe` installer.
+
+            ### Unsigned Build Notice
+            These builds are unsigned:
+            - **macOS:** If Gatekeeper says WavNav cannot be opened or is damaged, run `xattr -cr /Applications/WavNav.app` in Terminal (or allow it in *System Settings → Privacy & Security*).
+            - **Windows:** If SmartScreen appears, click **More info → Run anyway**.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

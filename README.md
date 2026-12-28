@@ -253,7 +253,16 @@ Click **Save / Export Kit…** in the bottom-right footer of the Kit Builder whe
 
 ## Installation, Building & Testing
 
-### Prerequisites
+### Prebuilt Releases (macOS & Windows)
+Download the latest installer from the [GitHub Releases](https://github.com/computercontrolled/wavnav/releases) page:
+- **macOS (Universal — Apple Silicon & Intel):** Open `WavNav_*_universal.dmg` and drag **WavNav** to Applications.
+- **Windows (64-bit):** Run `WavNav_*_x64-setup.exe`.
+
+> **Unsigned Release Notice:** Prebuilt releases are currently unsigned.
+> - **macOS:** If Gatekeeper reports WavNav can't be opened or is damaged, run `xattr -cr /Applications/WavNav.app` in Terminal (or allow it under *System Settings → Privacy & Security*).
+> - **Windows:** If SmartScreen appears, click **More info → Run anyway**.
+
+### Prerequisites (Building from Source)
 - **Node.js** (v18+ / npm)
 - **Rust** toolchain (`rustc` & `cargo`)
 - Platform Tauri v2 build prerequisites (on macOS: Xcode Command Line Tools)
